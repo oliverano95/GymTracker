@@ -11,7 +11,7 @@
 // Shown in the Settings window header so the build on the wrist is obvious at a
 // glance (useful when testing a sideloaded build or an App Store update).
 // MUST match "version" in package.json -- tests/test-version.js checks it.
-#define APP_VERSION "7.1.2"
+#define APP_VERSION "7.1.3"
 
 #define STORAGE_KEY_BASE   100
 #define SETTINGS_KEY_BASE  200
@@ -831,20 +831,30 @@ static void init_temp_values(Exercise *ex) {
     base_reps = 0;
     base_weight = 0;
   } else if (s_app.settings.prefill_mode == 1) {
-    // Mode 1: Safely peek at History (Flash Memory), fallback to Target if 0
+    // Mode 1: start from what was actually logged last time ("History").
+    //
+    // The numbers live in the routine slot's persist record, which the summary
+    // writes at the end of every workout. The exercise is matched by NAME (not
+    // by position) so a routine edited since — or the live swap feature — cannot
+    // pair an exercise with another one's history, and a set that was never
+    // performed falls back to the target.
+    RoutineHeader hdr;
+    int n = 0;
+    if (persist_read_data(STORAGE_KEY_BASE + s_app.state.current_slot, &hdr, sizeof(hdr)) > 0)
+      n = hdr.total_exercises;
+
+    int set_idx = ex->current_set - 1;
     Exercise hist_ex;
-    
-    // Loop through flash memory to find the matching exercise by name (safeguards against live swapping)
-    for (int i = 0; i < s_app.state.total_exercises; i++) {
-      if (persist_read_data(ROUTINE_EX_BASE + (s_app.state.current_slot * MAX_EXERCISES) + i, &hist_ex, sizeof(Exercise)) > 0) {
-        if (strcmp(hist_ex.name, ex->name) == 0) {
-          int hist_reps   = hist_ex.actual_reps[ex->current_set - 1];
-          int hist_weight = hist_ex.actual_weight[ex->current_set - 1];
-          if (hist_reps > 0) base_reps = hist_reps;
-          if (hist_weight > 0) base_weight = hist_weight;
-          break; // Match found, stop reading flash memory
-        }
+    for (int i = 0; i < n; i++) {
+      if (persist_read_data(ROUTINE_EX_BASE + (s_app.state.current_slot * MAX_EXERCISES) + i,
+                            &hist_ex, sizeof(Exercise)) <= 0) continue;
+      if (strcmp(hist_ex.name, ex->name) != 0) continue;
+
+      if (set_idx >= 0 && set_idx < 10) {
+        if (hist_ex.actual_reps[set_idx]   > 0) base_reps   = hist_ex.actual_reps[set_idx];
+        if (hist_ex.actual_weight[set_idx] > 0) base_weight = hist_ex.actual_weight[set_idx];
       }
+      break; // match found, stop reading flash memory
     }
   }
 
@@ -2287,11 +2297,24 @@ static void summary_window_load(Window *window) {
       }
     }
 
-    // Persist the progressed target so the next session starts from it, then
-    // clear the flag so the same delta is never assembled twice.
-    persist_write_data(ROUTINE_EX_BASE + (s_app.state.current_slot * MAX_EXERCISES) + i,
-                       &s_app.state.exercises[i], sizeof(Exercise));
+    // The target this exercise progressed to is persisted below, with all the
+    // others; only the flag is cleared here so the delta is never built twice.
     s_app.state.exercises[i].dirty = false;
+  }
+
+  // Persist every exercise back to its routine slot: the ACTUALS (which is what
+  // the "History" pre-fill reads at the start of the next session) together with
+  // any target auto-progression just raised.
+  //
+  // This used to happen only for exercises whose target had progressed, so the
+  // routine slot held real reps/weights for those alone and History pre-fill
+  // fell back to the target for every other exercise. Guarded on a real workout
+  // so merely opening the summary cannot blank the stored history.
+  if (s_app.state.workout_sec > 0) {
+    for (int i = 0; i < s_app.state.total_exercises; i++) {
+      persist_write_data(ROUTINE_EX_BASE + (s_app.state.current_slot * MAX_EXERCISES) + i,
+                         &s_app.state.exercises[i], sizeof(Exercise));
+    }
   }
 
   // Append the checksum (skipped if the delta filled the buffer, in which case
