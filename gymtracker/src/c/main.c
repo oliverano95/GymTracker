@@ -11,7 +11,7 @@
 // Shown in the Settings window header so the build on the wrist is obvious at a
 // glance (useful when testing a sideloaded build or an App Store update).
 // MUST match "version" in package.json -- tests/test-version.js checks it.
-#define APP_VERSION "7.1.3"
+#define APP_VERSION "7.1.4"
 
 #define STORAGE_KEY_BASE   100
 #define SETTINGS_KEY_BASE  200
@@ -33,6 +33,9 @@
 // v8 (protocol 2) sync bookkeeping — see the sequence-number block below.
 #define SYNC_SEQ_PHONE_KEY          948   // newest library sequence applied
 #define SYNC_EPOCH_ACK_KEY          949   // library epoch applied with it
+// v7.1.4: "Voice Note" (old action index 6) was removed from the shortcut
+// action list, so actions from 7 up shifted down one slot.
+#define V714_SHORTCUT_MIGRATION_KEY 950
 
 #define NUM_VARIATIONS 9
 
@@ -119,6 +122,19 @@ typedef struct {
   int  current_set;
   int  actual_reps[10];
   bool dirty;
+  // v7.1.4: sets bolted on by "Add Set" during THIS workout only. Kept next to
+  // `target_sets` (which already includes them, so the session, the progress
+  // bar and the report see them) and taken back off before the exercise is
+  // written to its routine slot, so the routine definition is untouched.
+  //
+  // It reuses the 3 bytes of tail padding that `dirty` (a bool) left in front
+  // of the struct's alignment, so sizeof(Exercise) stays 168 bytes. That
+  // matters: persisted records are blobs written with sizeof(Exercise), and
+  // persist_read_data() leaves the tail of the buffer untouched when the
+  // stored blob is shorter. A field appended past the old end would therefore
+  // read garbage from old records -- and the routine write-back subtracts
+  // this value from target_sets.
+  uint8_t session_extra_sets;
 } Exercise;
 
 // One sample in the session HR time-series (elapsed seconds + BPM).
@@ -181,7 +197,6 @@ typedef struct {
   int completed_sets[MAX_EXERCISES]; // jump-safe per-exercise completion
   bool hr_supported;         // OPT #2: checked once at workout start
   bool is_24h;               // OPT #8: cached once at workout start
-  DictationSession *dictation_session;
   int note_toast_prev_ex_idx;
 } WorkoutState;
 
@@ -277,8 +292,7 @@ static GymTrackerApp s_app = {
     .is_timed_active = false, .rest_seconds_remaining = 0, .routine_name = "No Routine",
     .total_exercises = 0, .total_workout_sets = 0, .current_slot = 0, .curr_ex_idx = 0,
     .workout_sec = 0, .peak_hr = 0, .total_hr = 0, .hr_samples = 0, .last_workout_sec = 0,
-    .edit_mode = 0, .temp_reps = 0, .temp_weight = 0, .sensation = 3,
-    .dictation_session = NULL
+    .edit_mode = 0, .temp_reps = 0, .temp_weight = 0, .sensation = 3
   },
   .storage = {
     .active_slots = 0, .slot_to_edit = -1, .target_swap_slot = -1
@@ -365,7 +379,6 @@ static void jump_to_exercise(int target_idx);
 static void perform_true_skip(void);
 static void perform_finish_set(void);
 static void perform_skip_set(void);
-static void perform_voice_note(void);
 static void execute_shortcut(int action_idx);
 static void start_workout_from_slot(int slot_idx);
 static void init_temp_values(Exercise *ex);
@@ -480,6 +493,17 @@ static int migrate_shortcut_index(int old_idx) {
   return old_idx;                 // 0..6 unchanged
 }
 
+// v7.1.4: "Voice Note" (index 6) was removed, so every action from there on
+// moved down one slot. Old 7 (Add Set) -> 6, old 8 (Jump) -> 7, and a stored
+// 6 (the removed voice note) falls back to Finish Set (4) rather than silently
+// becoming a different action. Runs after the v7.0.0 migration above, so the
+// indices seen here are already in the v7.0.0 numbering.
+static int migrate_shortcut_index_714(int old_idx) {
+  if (old_idx == 6) return 4;     // removed feature -> safe default
+  if (old_idx > 6)  return old_idx - 1;
+  return old_idx;                 // 0..5 unchanged
+}
+
 static void update_dark_theme_cache(struct tm *tick_time) {
   if (s_app.settings.dark_mode == 1) {
     s_dark_theme_cache = true;
@@ -586,6 +610,19 @@ static void load_settings(void) {
     save_setting(SK_SHORTCUT_DOWN, s_app.settings.shortcut_down);
     save_setting(SK_SHORTCUT_SEL,  s_app.settings.shortcut_select);
     persist_write_bool(V7_SHORTCUT_MIGRATION_KEY, true);
+  }
+
+  // v7.1.4 migration: "Voice Note" was removed from the shortcut action list,
+  // so every action after old slot 6 shifted down by one. A stored 6 (the
+  // removed voice note) becomes Finish Set instead of a different action.
+  if (!persist_exists(V714_SHORTCUT_MIGRATION_KEY)) {
+    s_app.settings.shortcut_up     = migrate_shortcut_index_714(s_app.settings.shortcut_up);
+    s_app.settings.shortcut_down   = migrate_shortcut_index_714(s_app.settings.shortcut_down);
+    s_app.settings.shortcut_select = migrate_shortcut_index_714(s_app.settings.shortcut_select);
+    save_setting(SK_SHORTCUT_UP,   s_app.settings.shortcut_up);
+    save_setting(SK_SHORTCUT_DOWN, s_app.settings.shortcut_down);
+    save_setting(SK_SHORTCUT_SEL,  s_app.settings.shortcut_select);
+    persist_write_bool(V714_SHORTCUT_MIGRATION_KEY, true);
   }
 }
 
@@ -1208,6 +1245,13 @@ static void perform_skip_set(void) {
 // exercise mid-workout. Linked exercises must keep matching target_sets, so a superset
 // grows as a pair and a giant set as a trio. Drop sets alternate normal/drop
 // sets, so they grow by a pair to keep the parity intact.
+//
+// v7.1.4: the added sets are SESSION ONLY. `target_sets` is raised for the rest
+// of the workout (progress bar, set counter, report), and the same amount is
+// recorded in `session_extra_sets` so the routine write-back at the end of the
+// workout can subtract it again. The stored routine -- and therefore the next
+// session's set count and the phone -- never sees the extra sets, while the
+// reps/weights actually performed (and any auto-progression) still persist.
 static void add_extra_set(void) {
   if (s_app.state.curr_ex_idx >= s_app.state.total_exercises) return;
   
@@ -1241,6 +1285,7 @@ static void add_extra_set(void) {
   // Safely apply the sets
   for (int i = first; i <= last; i++) {
     s_app.state.exercises[i].target_sets += inc;
+    s_app.state.exercises[i].session_extra_sets += inc;   // undone at save time
     s_app.state.total_workout_sets += inc;
   }
 
@@ -1250,29 +1295,8 @@ static void add_extra_set(void) {
   vibes_short_pulse();
 }
 
-static void dictation_session_callback(DictationSession *session, DictationSessionStatus status,
-                                       char *transcription, void *context) {
-  if (status == DictationSessionStatusSuccess) {
-    snprintf(s_app.state.exercises[s_app.state.curr_ex_idx].comment,
-             sizeof(s_app.state.exercises[0].comment), "%s", transcription);
-    vibes_short_pulse();
-    // Reflect the newly dictated note immediately on the toast, respecting
-    // the current SK_NOTE_TOAST mode (e.g. don't show during rest in
-    // modes 0/1/2/3; do show in modes 4/5).
-    update_note_toast_visibility();
-  }
-}
-
-static void perform_voice_note(void) {
-  if (!s_app.state.dictation_session) {
-    s_app.state.dictation_session = dictation_session_create(
-      sizeof(s_app.state.exercises[0].comment), dictation_session_callback, NULL);
-  }
-  dictation_session_start(s_app.state.dictation_session);
-}
-
 static void execute_shortcut(int action_idx) {
-  if (s_app.state.is_resting && action_idx != 4 && action_idx != 5 && action_idx != 6) return;
+  if (s_app.state.is_resting && action_idx != 4 && action_idx != 5) return;
   switch (action_idx) {
     case 0: push_variation_window(); break;
     case 1:
@@ -1286,12 +1310,8 @@ static void execute_shortcut(int action_idx) {
     case 3: perform_true_skip();  break;
     case 4: perform_finish_set(); break;
     case 5: perform_skip_set();   break;
-    case 6: perform_voice_note(); break;
+    case 6: add_extra_set();      break;
     case 7:
-      // v7.0.0: was "Add Ex. (Voice)". Adding exercises is phone-only now.
-      add_extra_set();
-      break;
-    case 8:
       push_jump_window();
       break;
   }
@@ -1552,9 +1572,9 @@ static void settings_draw_row_callback(GContext *ctx, const Layer *cell_layer,
       }
     }
   } else if (cell_index->section == 4) {
-    // v7.0.0: "Add Ex. (Voice)" was removed, so the action list is one shorter.
-    // Indices 0-6 are unchanged; old 8 (Add Set) -> 7 and old 9 (Jump) -> 8.
-    static const char *actions[] = {"Variations","View Note","Swap (Later)","Skip Entirely","Finish Set","Skip Set","Voice Note", "Add Set", "Jump (Go To)"};
+    // v7.1.4: "Voice Note" was removed, so the action list is one shorter.
+    // Indices 0-5 are unchanged; old 7 (Add Set) -> 6 and old 8 (Jump) -> 7.
+    static const char *actions[] = {"Variations","View Note","Swap (Later)","Skip Entirely","Finish Set","Skip Set","Add Set","Jump (Go To)"};
     switch (cell_index->row) {
       case 0: snprintf(title, sizeof(title), "Up Long Press");     snprintf(subtitle, sizeof(subtitle), "%s", actions[s_app.settings.shortcut_up]);     break;
       case 1: snprintf(title, sizeof(title), "Down Long Press");   snprintf(subtitle, sizeof(subtitle), "%s", actions[s_app.settings.shortcut_down]);   break;
@@ -1647,9 +1667,9 @@ static void settings_select_callback(MenuLayer *ml, MenuIndex *cell_index, void 
     }
   } else if (cell_index->section == 4) {
     switch (cell_index->row) {
-      case 0: s_app.settings.shortcut_up++;     if (s_app.settings.shortcut_up     > 8) s_app.settings.shortcut_up     = 0; save_setting(SK_SHORTCUT_UP,   s_app.settings.shortcut_up);     break;
-      case 1: s_app.settings.shortcut_down++;   if (s_app.settings.shortcut_down   > 8) s_app.settings.shortcut_down   = 0; save_setting(SK_SHORTCUT_DOWN, s_app.settings.shortcut_down);   break;
-      case 2: s_app.settings.shortcut_select++; if (s_app.settings.shortcut_select > 8) s_app.settings.shortcut_select = 0; save_setting(SK_SHORTCUT_SEL,  s_app.settings.shortcut_select); break;
+      case 0: s_app.settings.shortcut_up++;     if (s_app.settings.shortcut_up     > 7) s_app.settings.shortcut_up     = 0; save_setting(SK_SHORTCUT_UP,   s_app.settings.shortcut_up);     break;
+      case 1: s_app.settings.shortcut_down++;   if (s_app.settings.shortcut_down   > 7) s_app.settings.shortcut_down   = 0; save_setting(SK_SHORTCUT_DOWN, s_app.settings.shortcut_down);   break;
+      case 2: s_app.settings.shortcut_select++; if (s_app.settings.shortcut_select > 7) s_app.settings.shortcut_select = 0; save_setting(SK_SHORTCUT_SEL,  s_app.settings.shortcut_select); break;
     }
   } else if (cell_index->section == 5) {
     // v7.0.0: manual resend of a staged (never acknowledged) workout report.
@@ -2310,10 +2330,22 @@ static void summary_window_load(Window *window) {
   // routine slot held real reps/weights for those alone and History pre-fill
   // fell back to the target for every other exercise. Guarded on a real workout
   // so merely opening the summary cannot blank the stored history.
+  //
+  // v7.1.4: "Add Set" is session-only, so the sets it bolted on are taken back
+  // off the copy that goes to the slot (the live exercise keeps them until the
+  // session ends, and they stay in the report assembled above). The stored
+  // target_sets is thus exactly the routine's own value, while actual reps /
+  // weights and auto-progressed targets are persisted as before. Pre-existing
+  // inflated routines are left alone: only this session's delta is removed.
   if (s_app.state.workout_sec > 0) {
     for (int i = 0; i < s_app.state.total_exercises; i++) {
+      Exercise to_store = s_app.state.exercises[i];
+      int extra = (int)s_app.state.exercises[i].session_extra_sets;
+      to_store.session_extra_sets = 0;   // a routine slot never carries one
+      to_store.target_sets -= extra;
+      if (to_store.target_sets < 1) to_store.target_sets = 1;
       persist_write_data(ROUTINE_EX_BASE + (s_app.state.current_slot * MAX_EXERCISES) + i,
-                         &s_app.state.exercises[i], sizeof(Exercise));
+                         &to_store, sizeof(Exercise));
     }
   }
 
@@ -2820,7 +2852,6 @@ static void menu_swap_callback(int index, void *ctx)      { window_stack_remove(
 static void menu_skip_callback(int index, void *ctx)      { window_stack_remove(s_app.ui.mega_window, false); perform_true_skip(); }
 static void menu_finish_callback(int index, void *ctx)    { window_stack_remove(s_app.ui.mega_window, false); perform_finish_set(); }
 static void menu_skip_set_callback(int index, void *ctx)  { window_stack_remove(s_app.ui.mega_window, false); perform_skip_set(); }
-static void menu_voice_callback(int index, void *ctx)     { window_stack_remove(s_app.ui.mega_window, false); perform_voice_note(); }
 static void menu_jump_callback(int index, void *ctx)      { window_stack_remove(s_app.ui.mega_window, false); push_jump_window(); }
 static void mega_window_load(Window *window) {
   int n = 0;
@@ -2832,7 +2863,6 @@ static void mega_window_load(Window *window) {
                 ? s_app.state.exercises[s_app.state.curr_ex_idx].comment
                 : "No note attached",
     .callback = menu_note_callback };
-  s_app.ui.mega_menu_items[n++] = (SimpleMenuItem){ .title = "Record Voice Note",       .subtitle = "Dictate note for this exercise", .callback = menu_voice_callback };
   s_app.ui.mega_menu_items[n++] = (SimpleMenuItem){ .title = "Variations",              .subtitle = "Add a variation",               .callback = menu_var_callback };
   s_app.ui.mega_menu_items[n++] = (SimpleMenuItem){ .title = "Do Later (Swap)",         .subtitle = "Swap with next exercise",        .callback = menu_swap_callback };
   s_app.ui.mega_menu_items[n++] = (SimpleMenuItem){ .title = "Jump to Exercise",        .subtitle = "Go to any exercise in routine",  .callback = menu_jump_callback };
@@ -3934,6 +3964,7 @@ static void start_workout_from_slot(int slot_idx) {
   for (int j = 0; j < s_app.state.total_exercises; j++) {
     persist_read_data(ROUTINE_EX_BASE + (slot_idx * MAX_EXERCISES) + j, &s_app.state.exercises[j], sizeof(Exercise));
     s_app.state.exercises[j].current_set = 1;
+    s_app.state.exercises[j].session_extra_sets = 0;   // session-only, never inherited
     s_app.state.completed_sets[j] = 0;
     s_app.state.total_workout_sets += s_app.state.exercises[j].target_sets;
     
@@ -5275,10 +5306,6 @@ static void deinit(void) {
   if (s_app.ui.action_window)    { window_destroy(s_app.ui.action_window);    s_app.ui.action_window    = NULL; }
   if (s_app.ui.inspector_window) { window_destroy(s_app.ui.inspector_window); s_app.ui.inspector_window = NULL; }
   if (s_app.ui.ex_action_window) { window_destroy(s_app.ui.ex_action_window); s_app.ui.ex_action_window = NULL; }
-  if (s_app.state.dictation_session) {
-    dictation_session_destroy(s_app.state.dictation_session);
-    s_app.state.dictation_session = NULL;
-  }
 
   window_destroy(s_app.ui.main_window);
   s_app.ui.main_window = NULL;
